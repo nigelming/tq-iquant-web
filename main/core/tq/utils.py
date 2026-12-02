@@ -107,3 +107,24 @@ def close_tq():
             pass
         _tq = None
         _tq_initialized = False
+
+
+def reset_tq():
+    """连接已死时重建单例：清全局标志 + 从 sys.modules 摘除 tqcenter 模块。
+
+    通达信客户端重启后，进程内 tqcenter 的 DLL 连接会**静默死亡**（SDK 不抛
+    异常，只返回空数据），get_tq() 快路径永远命中死单例——2026-11-24/25 两次
+    hermes 14:20 信号被跳过且零日志的根因。唯一自愈路径是重建：必须同时把
+    sys.modules 里的 tqcenter 摘掉，否则 `from tqcenter import tq` 拿到的仍是
+    绑死旧 DLL 的同一模块对象，重新 initialize 无从谈起。
+
+    刻意不调用 _tq.close()：死连接上的 close 可能挂起或刷打印，直接丢弃即可；
+    下次 get_tq() 会重新导入模块并 initialize 建立新连接。
+    """
+    global _tq, _tq_initialized
+    with _init_lock:
+        _tq = None
+        _tq_initialized = False
+        for name in [n for n in sys.modules
+                     if n == "tqcenter" or n.startswith("tqcenter.")]:
+            sys.modules.pop(name, None)

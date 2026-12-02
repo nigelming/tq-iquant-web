@@ -246,15 +246,33 @@ class TdxTqDispatcher(OrderDispatcher):
             if not self._connected:
                 tail = out.getvalue().strip().splitlines()
                 self._last_error = tail[-1] if tail else "获取交易账户句柄失败"
+                self._reset_tq()
             return self._connected
         except TDXConnectionError as e:
             self._connected = False
             self._last_error = str(e)
+            self._reset_tq()
             return False
         except Exception as e:  # 通达信未启动/未登录，多为 TQ 内部异常
             self._connected = False
             self._last_error = "连接通达信失败，请确认客户端已启动并登录资金账号：%s" % e
+            self._reset_tq()
             return False
+
+    def _reset_tq(self) -> None:
+        """连接失败时重置进程内 TQ 单例（客户端重启后旧 DLL 连接已死）。
+
+        每次失败都重置是安全且幂等的：下次 get_tq() 重新导入模块并 initialize；
+        客户端确实未启动时，initialize 快速抛 TDXConnectionError，错误信息原样
+        保留，行为与修复前一致——只是不再永久绑死陈旧单例。
+        """
+        try:
+            from core.tq.utils import reset_tq
+            reset_tq()
+            logger.warning("通达信连接失败，已重置进程内 TQ 单例待重建：%s",
+                           self._last_error)
+        except Exception:  # noqa: BLE001 — 重置失败不应掩盖原始错误
+            logger.debug("重置 TQ 单例失败（忽略）", exc_info=True)
 
     def heartbeat(self) -> bool:
         if not self._connected or self._account_id < 0:
@@ -263,9 +281,11 @@ class TdxTqDispatcher(OrderDispatcher):
             self._query("query_stock_asset", {})
         except TDXConnectionError:
             self._connected = False
+            self._reset_tq()
             return False
         if self._last_error:
             self._connected = False
+            self._reset_tq()
             return False
         return True
 

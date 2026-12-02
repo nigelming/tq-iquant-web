@@ -995,3 +995,53 @@ def test_match_legacy_fuzzy_rejects_fabricated_row():
     }
     assert OrderStateMachine.match_legacy_fuzzy(live_order, [fabricated], set()) is None
     assert OrderStateMachine.match_legacy_fuzzy(live_order, [real], set()) == "W200"
+
+
+# ---------------- 心跳失败自愈（reset_tq） ----------------
+
+def test_tdx_heartbeat_query_error_resets_tq(monkeypatch):
+    """查询抛 TDXConnectionError → 连接已死，重置进程内 TQ 单例待重建。"""
+    import core.tq.utils as tq_utils
+    from core.tq.utils import TDXConnectionError
+
+    resets = []
+    monkeypatch.setattr(tq_utils, "reset_tq", lambda: resets.append(1))
+    d = TdxTqDispatcher(account="")
+    d._connected = True
+    d._account_id = 1
+
+    def _boom(*a, **kw):
+        raise TDXConnectionError("boom")
+
+    monkeypatch.setattr(d, "_query", _boom)
+    assert d.heartbeat() is False
+    assert resets == [1]
+
+
+def test_tdx_heartbeat_stale_error_resets_tq(monkeypatch):
+    """查询返回 ErrorId!=0（_last_error 非空）→ 同样触发重置。"""
+    import core.tq.utils as tq_utils
+
+    resets = []
+    monkeypatch.setattr(tq_utils, "reset_tq", lambda: resets.append(1))
+    d = TdxTqDispatcher(account="")
+    d._connected = True
+    d._account_id = 1
+    monkeypatch.setattr(d, "_query", lambda *a, **kw: {})
+    d._last_error = "query_stock_asset 查询失败：xxx"
+    assert d.heartbeat() is False
+    assert resets == [1]
+
+
+def test_tdx_heartbeat_success_no_reset(monkeypatch):
+    import core.tq.utils as tq_utils
+
+    resets = []
+    monkeypatch.setattr(tq_utils, "reset_tq", lambda: resets.append(1))
+    d = TdxTqDispatcher(account="")
+    d._connected = True
+    d._account_id = 1
+    d._last_error = ""
+    monkeypatch.setattr(d, "_query", lambda *a, **kw: {})
+    assert d.heartbeat() is True
+    assert resets == []

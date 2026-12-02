@@ -57,3 +57,58 @@ def test_alert_dispatcher_never_places_order(monkeypatch):
         d.place_order(None)
     assert d.get_positions() == []
     assert d.get_asset() == {}
+
+
+# ---------------- heartbeat 失败自愈（reset_tq） ----------------
+
+def _patch_heartbeat_data(monkeypatch, raw=None, exc=None):
+    """替身 TQData：返回 raw 或抛 exc。heartbeat 内部 `from core.tq.data
+    import TQData` 是每次调用时导入，patch 模块属性即可生效。"""
+    import core.tq.data as tq_data
+
+    class _FakeTQData:
+        def get_history_raw(self, *a, **kw):
+            if exc is not None:
+                raise exc
+            return raw
+
+    monkeypatch.setattr(tq_data, "TQData", _FakeTQData)
+
+
+def _patch_reset_spy(monkeypatch):
+    import core.tq.utils as tq_utils
+    resets = []
+    monkeypatch.setattr(tq_utils, "reset_tq", lambda: resets.append(1))
+    return resets
+
+
+def test_alert_heartbeat_empty_data_resets_tq(monkeypatch):
+    """SDK 静默死亡返回空数据 → reset_tq（2026-11-24/25 事故自愈路径）。"""
+    import pandas as pd
+
+    _patch_heartbeat_data(monkeypatch, raw={"1d": {"Close": pd.DataFrame()}})
+    resets = _patch_reset_spy(monkeypatch)
+    d = AlertDataDispatcher()
+    assert d.heartbeat() is False
+    assert resets == [1]
+    assert "TQ 行情不可用" in d.last_error
+
+
+def test_alert_heartbeat_exception_resets_tq(monkeypatch):
+    _patch_heartbeat_data(monkeypatch, exc=RuntimeError("SDK boom"))
+    resets = _patch_reset_spy(monkeypatch)
+    d = AlertDataDispatcher()
+    assert d.heartbeat() is False
+    assert resets == [1]
+
+
+def test_alert_heartbeat_success_no_reset(monkeypatch):
+    import pandas as pd
+
+    _patch_heartbeat_data(
+        monkeypatch, raw={"1d": {"Close": pd.Series([1.0])}})
+    resets = _patch_reset_spy(monkeypatch)
+    d = AlertDataDispatcher()
+    assert d.heartbeat() is True
+    assert resets == []
+    assert d.last_error == ""

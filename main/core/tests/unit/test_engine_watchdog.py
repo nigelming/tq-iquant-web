@@ -330,3 +330,40 @@ def test_config_seconds_invalid_falls_back_to_default():
     assert config_seconds(
         "heartbeat_timeout_seconds", 90,
         {"live": {"heartbeat_timeout_seconds": 45}}) == 45
+
+
+# ---------------- 通道探针：alert（与 tdx 同源 TQ 行情） ----------------
+
+def test_alert_channel_offline_alerts_market_data_stalled():
+    """alert 通道 _bridge_online=False → market_data_stalled（Bug B 回归：
+    2026-11-24/25 通道探针不认识 alert，watchdog 对心跳失败全程沉默）。"""
+    eng = _Engine(channel="alert", started=NOW - timedelta(seconds=900), tick=NOW)
+    eng._bridge_online = False
+    wd = _watchdog({1: eng}, market_stall_seconds=180)
+    wd.scan()
+    assert len(_risk(eng, "market_data_stalled")) == 1
+
+
+def test_alert_channel_online_no_false_alarm():
+    eng = _Engine(channel="alert", started=NOW - timedelta(seconds=900), tick=NOW)
+    eng._snapshot_synth = SimpleNamespace(
+        last_completed_at=NOW - timedelta(seconds=10))
+    wd = _watchdog({1: eng}, market_stall_seconds=180)
+    wd.scan()
+    assert eng.events == []
+
+
+def test_alert_channel_offline_recovers():
+    eng = _Engine(channel="alert", started=NOW - timedelta(seconds=900), tick=NOW)
+    eng._bridge_online = False
+    wd = _watchdog({1: eng}, market_stall_seconds=180)
+    wd.scan()
+    assert wd.status()["active_alarms"] == [
+        {"session_id": 1, "rule": "market_data_stalled"}]
+
+    eng._bridge_online = True
+    eng._snapshot_synth = SimpleNamespace(
+        last_completed_at=NOW - timedelta(seconds=10))
+    wd.scan()
+    assert wd.status()["active_alarms"] == []
+    assert any(e["type"] == "market_data_recovered" for e in eng.events)

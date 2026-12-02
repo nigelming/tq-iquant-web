@@ -329,7 +329,9 @@ class EngineWatchdog:
     # ---------------------------------------------------------------- 通道探针
     def _probe(self, channel: str, now: datetime, session_id: int,
                engine: object) -> Optional[StallSignal]:
-        if channel == "tdx_tq":
+        if channel in ("tdx_tq", "alert"):
+            # alert 与 tdx 同源（同进程 TQ 行情单例），探针共用：2026-11-24/25
+            # 事故中 alert 通道心跳持续失败但探针不认识 "alert"，全程沉默。
             return self._probe_tdx(now, session_id, engine)
         if channel == "ths_ui":
             return self._probe_ths(now, session_id, engine)
