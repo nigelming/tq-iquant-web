@@ -339,3 +339,62 @@ def test_execute_logs_signal_schedule(caplog):
     assert "session=7" in msg
     assert "mode=inject" in msg
     assert "codes=1" in msg
+
+
+# ---------------- hermes 纸面持仓风控接线（0020） ----------------
+
+class RiskMonitor(FakeMonitor):
+    execution_mode = "hermes"
+
+    def __init__(self):
+        super().__init__()
+        self.risk_calls = []
+
+    def evaluate_risk(self, portfolio, strategies, bar_time=None, quote=None):
+        self.risk_calls.append((portfolio, strategies, bar_time, quote))
+
+
+def test_execute_runs_hermes_risk_evaluation():
+    strategy = _strategy(signal_frequency="1d", signal_at="14:30",
+                         signal_data_end="completed")
+    md = ExecuteMarketData()
+    mon = RiskMonitor()
+    sched = SignalScheduler(
+        _exec_ctx(strategy, _BARS), md,
+        lambda: FakeCalendar([date(2026, 10, 23), date(2026, 10, 26)]),
+        {1: "momentum"}, {"momentum": 200}, {1: 10}, mon, FakeAlert(),
+    )
+    batch = DueBatch(
+        portfolio=_exec_ctx(strategy, _BARS).portfolios[0],
+        strategies=[strategy], frequency="1d", period="1d", mode="inject",
+        bar_time=datetime(2026, 10, 26, 14, 30),
+        data_end_date=date(2026, 10, 23),
+    )
+    sched.execute(batch)
+    assert mon.risk_calls, "hermes 模式 execute 后应跑纸面持仓风控"
+    portfolio, strategies, bar_time, quote = mon.risk_calls[0]
+    assert bar_time == datetime(2026, 10, 26, 14, 30)
+    assert strategies == [strategy]
+    assert quote is not None
+
+
+def test_execute_skips_risk_for_plain_monitor():
+    """无 execution_mode 的 monitor（老测试/非 hermes）不跑风控，行为不变。"""
+    strategy = _strategy(signal_frequency="1d", signal_at="14:30",
+                         signal_data_end="completed")
+    md = ExecuteMarketData()
+    mon = FakeMonitor()
+    sched = SignalScheduler(
+        _exec_ctx(strategy, _BARS), md,
+        lambda: FakeCalendar([date(2026, 10, 23), date(2026, 10, 26)]),
+        {1: "momentum"}, {"momentum": 200}, {1: 10}, mon, FakeAlert(),
+    )
+    batch = DueBatch(
+        portfolio=_exec_ctx(strategy, _BARS).portfolios[0],
+        strategies=[strategy], frequency="1d", period="1d", mode="inject",
+        bar_time=datetime(2026, 10, 26, 14, 30),
+        data_end_date=date(2026, 10, 23),
+    )
+    sched.execute(batch)
+    assert not hasattr(mon, "risk_calls") or not getattr(mon, "risk_calls", [])
+    assert mon.calls

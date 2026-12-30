@@ -245,3 +245,232 @@ def test_persist_logs_signal_schedule(caplog):
     assert "n=1" in msg
     assert "000001.SZ" in msg
     assert "mode=hermes" in msg
+
+
+# ---------------- hermes 纸面持仓风控（卖出信号） ----------------
+
+def _seed_open_signal(Session, entry="10.000", code="000001.SZ",
+                      bar_time=datetime(2026, 10, 23, 14, 20)):
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code=code, period="1d", bar_time=bar_time,
+        formula_name="momentum", signal_name="buy", signal_type="OPEN",
+        trigger_value=1, price=Decimal(entry), entry_price=Decimal(entry),
+        execution_mode="hermes", status="new",
+    ))
+    db.commit()
+    db.close()
+
+
+def _hermes_monitor(Session, events=None, mode="hermes"):
+    return SignalMonitor(
+        1, Session, FakeAlert(),
+        (lambda t, p: events.append((t, p))) if events is not None else (lambda t, p: None),
+        mode, send_warn_enabled=False,
+        clock=lambda: datetime(2026, 10, 26, 14, 20),
+    )
+
+
+def _risk_ctx(**ratios):
+    base = dict(stop_loss_ratio=Decimal("0.08"),
+                take_profit_ratio=Decimal("0.15"),
+                trailing_stop_ratio=Decimal("0.03"))
+    base.update(ratios)
+    st = SimpleNamespace(strategy_id=1, period="1d", formula_id=10,
+                         formula_name="momentum", **base)
+    return SimpleNamespace(portfolio_id=1, strategies=[st])
+
+
+def _quote_of(closes):
+    """closes: [(stime8, close, high)] → quote(code, period, count) 可调用。"""
+    bars = [{"stime": d, "open": c, "high": h, "low": c, "close": c,
+             "volume": 100} for d, c, h in closes]
+
+    def quote(code, period="1d", count=10):
+        return bars
+    return quote
+
+
+_BATCH_T = datetime(2026, 10, 26, 14, 20)
+
+
+def test_persist_records_entry_price_on_buy_signals():
+    """OPEN 落库时 entry_price=14:20 信号价（人工买入价基准）。"""
+    Session, _ = _factory()
+    _seed(Session)
+    mon = _hermes_monitor(Session)
+    cache = {(1, "000001.SZ", datetime(2026, 10, 26, 14, 30)): [
+        {"name": "buy", "value": 1},
+    ]}
+    ctx = _ctx()
+    mon.evaluate(ctx, _bar(), cache, strategies=ctx.strategies, frequency="1d")
+    db = Session()
+    row = db.query(LiveSignal).one()
+    assert float(row.entry_price) == 12.34
+    db.close()
+
+
+def test_hermes_risk_stop_loss_signal():
+    """纸面持仓亏损 ≥ stop_loss → 落 stop_loss CLOSE 卖出信号。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session, events := [])
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.1), ("20261026", 9.1, 9.1)]))
+    db = Session()
+    rows = db.query(LiveSignal).filter(LiveSignal.signal_type == "CLOSE").all()
+    assert len(rows) == 1
+    r = rows[0]
+    assert r.signal_name == "stop_loss"
+    assert r.status == "new"
+    assert r.execution_mode == "hermes"
+    assert float(r.price) == 9.1
+    assert float(r.entry_price) == 10.0
+    assert r.trigger_value == 8
+    assert r.bar_time == _BATCH_T
+    db.close()
+    assert events and events[0][0] == "signal"
+
+
+def test_hermes_risk_trailing_stop_signal():
+    """期间最高价回落 ≥ trailing_stop → trailing_stop CLOSE。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.2), ("20261024", 11.5, 11.5),
+                          ("20261026", 11.0, 11.2)]))
+    db = Session()
+    rows = db.query(LiveSignal).filter(LiveSignal.signal_type == "CLOSE").all()
+    assert len(rows) == 1
+    assert rows[0].signal_name == "trailing_stop"
+    assert rows[0].trigger_value == 3
+    db.close()
+
+
+def test_hermes_risk_take_profit_signal():
+    """浮盈 ≥ take_profit → take_profit CLOSE。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.0), ("20261026", 11.6, 11.6)]))
+    db = Session()
+    rows = db.query(LiveSignal).filter(LiveSignal.signal_type == "CLOSE").all()
+    assert len(rows) == 1
+    assert rows[0].signal_name == "take_profit"
+    assert rows[0].trigger_value == 15
+    db.close()
+
+
+def test_hermes_risk_no_breach_no_signal():
+    """未触及任何阈值 → 不落任何卖出信号。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.3), ("20261026", 10.4, 10.6)]))
+    db = Session()
+    assert db.query(LiveSignal).filter(
+        LiveSignal.signal_type == "CLOSE").count() == 0
+    db.close()
+
+
+def test_hermes_risk_priority_stop_loss_first():
+    """止损 > 回落：同 bar 同时满足只落 stop_loss 一条。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.0), ("20261024", 11.5, 11.5),
+                          ("20261026", 9.0, 11.5)]))
+    db = Session()
+    rows = db.query(LiveSignal).filter(LiveSignal.signal_type == "CLOSE").all()
+    assert len(rows) == 1
+    assert rows[0].signal_name == "stop_loss"
+    db.close()
+
+
+def test_hermes_risk_closed_position_not_repeated():
+    """卖出信号落库即记账（CLOSE 回放清仓）：次日不再重复建议。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    quote = _quote_of([("20261023", 10.0, 10.1), ("20261026", 9.1, 9.1)])
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=quote)
+    next_t = datetime(2026, 10, 27, 14, 20)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=next_t, quote=quote)
+    db = Session()
+    assert db.query(LiveSignal).filter(
+        LiveSignal.signal_type == "CLOSE").count() == 1
+    db.close()
+
+
+def test_hermes_risk_idempotent_same_bar_time():
+    """同 bar_time 幂等：重复评估不重复落库。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    quote = _quote_of([("20261023", 10.0, 10.1), ("20261026", 9.1, 9.1)])
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=quote)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=quote)
+    db = Session()
+    assert db.query(LiveSignal).filter(
+        LiveSignal.signal_type == "CLOSE").count() == 1
+    db.close()
+
+
+def test_hermes_risk_skipped_for_alert_mode():
+    """alert 模式不跑纸面风控（行为保持不变）。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session, mode="alert")
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.1), ("20261026", 9.1, 9.1)]))
+    db = Session()
+    assert db.query(LiveSignal).filter(
+        LiveSignal.signal_type == "CLOSE").count() == 0
+    db.close()
+
+
+def test_hermes_risk_missing_price_tolerated():
+    """历史信号无价格（entry 未知）→ 跳过不误报。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 23, 14, 20),
+        formula_name="momentum", signal_name="buy", signal_type="OPEN",
+        trigger_value=1, price=None, execution_mode="hermes", status="new",
+    ))
+    db.commit()
+    db.close()
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx(), _risk_ctx().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.1), ("20261026", 9.1, 9.1)]))
+    db = Session()
+    assert db.query(LiveSignal).filter(
+        LiveSignal.signal_type == "CLOSE").count() == 0
+    db.close()

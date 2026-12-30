@@ -169,6 +169,14 @@ class SignalScheduler:
             codes = self._execute_inject(batch)
         else:
             codes = self._execute_compute(batch)
+        # 0020 hermes 纸面持仓风控：信号算完后对持仓按止损/止盈/回落判定，
+        # 触发即落 CLOSE 卖出信号（SignalMonitor.evaluate_risk，仅 hermes 模式）。
+        if (getattr(self.monitor, "execution_mode", None) == "hermes"
+                and hasattr(self.monitor, "evaluate_risk")):
+            self.monitor.evaluate_risk(
+                batch.portfolio, batch.strategies,
+                bar_time=batch.bar_time, quote=self._quote,
+            )
         logger.info(
             "[signal-schedule] execute session=%s portfolio=%s mode=%s "
             "strategies=%d codes=%d elapsed_ms=%d",

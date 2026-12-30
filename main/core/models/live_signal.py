@@ -30,6 +30,9 @@ class LiveSignal(Base):
     signal_type = Column(String(10), nullable=False)
     trigger_value = Column(Integer, nullable=False)
     price = Column(Numeric(10, 3), nullable=True)
+    # hermes 人工执行买入价基准（0020）：OPEN/ADD 落库时记信号 bar 价
+    # （1d 即 14:20 信号价）；风控 CLOSE 信号记触发时的持仓成本。
+    entry_price = Column(Numeric(10, 3), nullable=True)
     execution_mode = Column(String(10), nullable=False)
     status = Column(String(15), nullable=False, server_default="new", default="new")
     alert_status = Column(String(15), nullable=True)

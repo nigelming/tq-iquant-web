@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from core.models import LiveSignal
 from core.tq.alert import WarnItem
 from core.engine.live.timing import now_shanghai
+from core.engine.bar_poller import parse_bar_time, to_ohlcv
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,9 @@ class SignalMonitor:
                     if (current is not None
                             and current == cfg["trigger_value"]
                             and previous != current):
+                        stype = (cfg["signal_type"].value
+                                 if hasattr(cfg["signal_type"], "value")
+                                 else str(cfg["signal_type"]))
                         candidates.append({
                             "portfolio_id": portfolio.portfolio_id,
                             "strategy_id": st.strategy_id,
@@ -81,11 +85,15 @@ class SignalMonitor:
                             "period": st.period,
                             "bar_time": bar.bar_time,
                             "signal_name": name,
-                            "signal_type": cfg["signal_type"].value
-                            if hasattr(cfg["signal_type"], "value")
-                            else str(cfg["signal_type"]),
+                            "signal_type": stype,
                             "trigger_value": cfg["trigger_value"],
                             "price": bar.stocks[code].get("close"),
+                            # 0020 hermes：买入价基准 = 信号 bar 价（1d 即 14:20 价）
+                            "entry_price": (
+                                bar.stocks[code].get("close")
+                                if stype in ("OPEN", "ADD")
+                                else None
+                            ),
                         })
                         # 记录推送前的水位：send_warn 失败时回滚，下轮重试
                         prev_values[key] = previous
@@ -126,6 +134,7 @@ class SignalMonitor:
                     signal_type=c["signal_type"],
                     trigger_value=c["trigger_value"],
                     price=c.get("price"),
+                    entry_price=c.get("entry_price"),
                     execution_mode=self.execution_mode,
                     status="new",
                 )
@@ -199,11 +208,163 @@ class SignalMonitor:
             "signal_type": r.signal_type,
             "bar_time": r.bar_time.isoformat(),
             "price": str(r.price) if r.price is not None else None,
+            "entry_price": str(r.entry_price) if r.entry_price is not None else None,
             "execution_mode": r.execution_mode,
             "alert_status": r.alert_status,
             "alert_error": r.alert_error,
             "tdx_run_id": r.tdx_run_id,
         })
+
+    # ---------------- hermes 纸面持仓风控（0020，卖出信号） ----------------
+
+    def evaluate_risk(self, portfolio, strategies, bar_time, quote) -> None:
+        """hermes 纸面持仓风控：从信号流水回放持仓，按止损 > 止盈 > 回落
+        优先级判定，触发即落 CLOSE 卖出信号（人工照单执行，core 不下单）。
+
+        - 持仓回放：OPEN/ADD=持有（entry_price 记买入价）、CLOSE=清仓、
+          REDUCE=持有不变；卖出信号落库即记账，卖过不重复建议。
+        - 价格：quote(code, period, count) 取 1d bars，期间最高价做回落
+          跟踪基准，末根 close 为现价（1d 形成中 bar 的 close ≈ 14:20 现价）。
+        - 仅 execution_mode=hermes 运行；同 bar_time 幂等（DB 唯一键兜底）。
+        - quote 由调度层注入（SignalScheduler._quote，背后是 dispatcher）。
+        """
+        if self.execution_mode != "hermes":
+            return
+        db = self._db()
+        try:
+            rows = (
+                db.query(LiveSignal)
+                .filter(
+                    LiveSignal.live_session_id == self.session_id,
+                    LiveSignal.portfolio_strategy_id == portfolio.portfolio_id,
+                )
+                .order_by(LiveSignal.bar_time, LiveSignal.id)
+                .all()
+            )
+            holdings: dict = {}
+            for r in rows:
+                key = (r.strategy_id, r.stock_code)
+                if r.signal_type in ("OPEN", "ADD"):
+                    holdings[key] = r
+                elif r.signal_type == "CLOSE":
+                    holdings.pop(key, None)
+            st_by_id = {s.strategy_id: s for s in strategies}
+            new_rows = []
+            for (sid, code), open_row in sorted(holdings.items()):
+                st = st_by_id.get(sid)
+                if st is None or open_row.price is None or open_row.price <= 0:
+                    continue
+                current, highest = self._risk_prices(
+                    quote, code, st.period, open_row.bar_time
+                )
+                if current is None or highest is None or highest <= 0:
+                    continue
+                gate = self._risk_gate(st, open_row.price, current, highest)
+                if gate is None:
+                    continue
+                exists = db.query(LiveSignal).filter_by(
+                    live_session_id=self.session_id,
+                    portfolio_strategy_id=portfolio.portfolio_id,
+                    strategy_id=sid, stock_code=code,
+                    signal_name=gate["name"], bar_time=bar_time,
+                ).first()
+                if exists is not None:
+                    continue
+                row = LiveSignal(
+                    live_session_id=self.session_id,
+                    portfolio_strategy_id=portfolio.portfolio_id,
+                    strategy_id=sid,
+                    formula_id=getattr(st, "formula_id", None),
+                    stock_code=code,
+                    period=st.period,
+                    bar_time=bar_time,
+                    formula_name="risk",
+                    signal_name=gate["name"],
+                    signal_type="CLOSE",
+                    trigger_value=gate["trigger_value"],
+                    price=current,
+                    entry_price=open_row.price,
+                    execution_mode=self.execution_mode,
+                    status="new",
+                )
+                db.add(row)
+                db.flush()
+                logger.info(
+                    "[hermes-risk] sell signal session=%s gate=%s code=%s "
+                    "entry=%s current=%s highest=%s",
+                    self.session_id, gate["name"], code, open_row.price,
+                    current, highest,
+                )
+                new_rows.append(row)
+            db.commit()
+            for r in new_rows:
+                self._emit_signal(r)
+        except Exception:
+            db.rollback()
+            logger.exception("hermes risk evaluation failed")
+        finally:
+            db.close()
+
+    def _risk_prices(self, quote, code, period, entry_bar_time):
+        """期间最高价（建仓日起）与现价（末根 bar close）。"""
+        days_back = max(
+            10, (self.clock().date() - entry_bar_time.date()).days + 5
+        )
+        count = min(int(days_back * 1.5) + 5, 600)
+        try:
+            bars = quote(code, period=period, count=count) or []
+        except Exception:  # noqa: BLE001
+            logger.exception("hermes risk quote failed code=%s", code)
+            return None, None
+        series = []
+        for b in bars:
+            bt = parse_bar_time(b)
+            ohlcv = to_ohlcv(b)
+            if ohlcv.get("close") is None or ohlcv["close"] <= 0:
+                continue
+            series.append((bt, ohlcv))
+        if not series:
+            return None, None
+        current = series[-1][1]["close"]
+        entry_date = entry_bar_time.date()
+        highs = [
+            o["high"] if o.get("high") and o["high"] > 0 else o["close"]
+            for bt, o in series
+            if bt is None or bt.date() >= entry_date
+        ]
+        highest = max(highs) if highs else None
+        return current, highest
+
+    def _risk_gate(self, st, entry, current, highest):
+        """止损 > 止盈 > 回落，返回首个触发的闸门；未触发返回 None。
+        trigger_value 存阈值百分数整数（8/15/3），与列表展示口径一致。"""
+        sl = self._ratio(getattr(st, "stop_loss_ratio", None))
+        tp = self._ratio(getattr(st, "take_profit_ratio", None))
+        tr = self._ratio(getattr(st, "trailing_stop_ratio", None))
+        if entry and entry > 0:
+            loss = (entry - current) / entry
+            if sl and loss >= sl:
+                return {"name": "stop_loss", "trigger_value": int(sl * 100)}
+            profit = (current - entry) / entry
+            if tp and profit >= tp:
+                return {"name": "take_profit", "trigger_value": int(tp * 100)}
+        if tr and highest and highest > 0 and current <= highest:
+            drawdown = (highest - current) / highest
+            if drawdown >= tr:
+                return {"name": "trailing_stop", "trigger_value": int(tr * 100)}
+        return None
+
+    @staticmethod
+    def _ratio(v):
+        if v is None:
+            return None
+        try:
+            from decimal import Decimal
+            r = Decimal(str(v))
+        except Exception:  # noqa: BLE001
+            return None
+        return r if r > 0 else None
+
 
     def report_runtime_error(self, portfolio, strategy, formula_name: str,
                              message: str) -> None:

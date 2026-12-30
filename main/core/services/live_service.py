@@ -1843,6 +1843,7 @@ def serialize_signal(s: LiveSignal) -> dict:
         "signal_type": s.signal_type,
         "trigger_value": s.trigger_value,
         "price": str(s.price) if s.price is not None else None,
+        "entry_price": str(s.entry_price) if s.entry_price is not None else None,
         "execution_mode": s.execution_mode,
         "status": s.status,
         "alert_status": s.alert_status,
