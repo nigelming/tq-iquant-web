@@ -16,7 +16,7 @@ import {
   recoverLiveBreaker, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas,
   type PortfolioItem, type LiveSessionItem,
   type LiveChannelInfo, type LiveEngineKey, type LiveExecutionMode, type LiveSignalItem,
-  type FormulaItem,
+  type FormulaItem, getHermesPositions, type HermesPositionItem,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import { deriveBlockCode } from '../utils/blockCode'
@@ -583,7 +583,40 @@ async function testChannel() {
   }
 }
 
-onMounted(() => { load() })
+// ---- 0020: hermes 纸面持仓（信号流水回放 + TQ 现价/浮盈/回撤）----
+const hermesPositions = ref<HermesPositionItem[]>([])
+const hermesPositionsLoading = ref(false)
+
+async function loadHermesPositions() {
+  hermesPositionsLoading.value = true
+  try {
+    const d = await getHermesPositions()
+    hermesPositions.value = d.items
+  } catch {
+    hermesPositions.value = []  // 行情/TQ 故障不阻塞页面
+  } finally {
+    hermesPositionsLoading.value = false
+  }
+}
+
+function pct(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—'
+  const s = (v * 100).toFixed(1)
+  return v > 0 ? `+${s}%` : `${s}%`
+}
+function ratioClass(v: number | null | undefined): string {
+  if (v === null || v === undefined) return ''
+  return v > 0 ? 'pos-green' : 'pos-red'
+}
+/** 风控线提示：浮盈/回撤已越过策略风控阈值（后端 0020 会落 CLOSE 卖出信号，此处仅展示）。 */
+function riskHint(p: HermesPositionItem): string | null {
+  if (p.profit_ratio != null && p.stop_loss_ratio != null && p.profit_ratio <= -p.stop_loss_ratio) return '已破止损线'
+  if (p.profit_ratio != null && p.take_profit_ratio != null && p.profit_ratio >= p.take_profit_ratio) return '已过止盈线'
+  if (p.drawdown_ratio != null && p.trailing_stop_ratio != null && p.drawdown_ratio >= p.trailing_stop_ratio) return '已过移动止损线'
+  return null
+}
+
+onMounted(() => { load(); loadHermesPositions() })
 onUnmounted(closeEventStreams)
 </script>
 
@@ -677,6 +710,53 @@ onUnmounted(closeEventStreams)
       </tbody>
     </table>
     <div v-if="sessions.length === 0" class="empty-state"><p>暂无实盘 session</p></div>
+  </div>
+
+  <!-- 0020: hermes 纸面持仓（信号流水回放，人工执行的纸面账本） -->
+  <div class="card table-wrap" style="margin-top:16px" data-test="paper-positions">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h3 style="margin:0">
+        纸面持仓
+        <span style="font-size:13px;color:var(--ink-soft);font-weight:normal;margin-left:8px">
+          Hermes 模式：按信号流水推算的纸面账本（假设人工按 14:20 信号价成交），现价取最新日收盘
+        </span>
+      </h3>
+      <button class="btn btn-sm" :disabled="hermesPositionsLoading" data-test="paper-positions-refresh" @click="loadHermesPositions">
+        {{ hermesPositionsLoading ? '刷新中…' : '刷新' }}
+      </button>
+    </div>
+    <table v-if="hermesPositions.length > 0">
+      <thead><tr>
+        <th>代码</th><th>组合/策略</th><th>买入价</th><th>买入时间</th><th>现价</th><th>期间最高</th>
+        <th>浮盈</th><th>高点回撤</th><th>风控线</th><th>状态</th>
+      </tr></thead>
+      <tbody>
+        <tr v-for="p in hermesPositions" :key="`${p.entry_signal_id ?? p.stock_code}-${p.strategy_id ?? 0}`"
+          :class="{ 'risk-near': riskHint(p) }">
+          <td><b>{{ p.stock_code }}</b></td>
+          <td style="color:var(--ink-soft)">
+            {{ p.portfolio_id != null ? portfolioName(p.portfolio_id) : '—' }}
+            / {{ strategyName(p.portfolio_id ?? null, p.strategy_id) }}
+          </td>
+          <td>{{ p.entry_price }}</td>
+          <td style="color:var(--ink-soft)">{{ (p.entry_time || '').replace('T', ' ').slice(0, 16) }}</td>
+          <td>{{ p.price ?? '—' }}</td>
+          <td>{{ p.highest_price ?? '—' }}</td>
+          <td :class="ratioClass(p.profit_ratio)">{{ pct(p.profit_ratio) }}</td>
+          <td>{{ pct(p.drawdown_ratio) }}</td>
+          <td style="color:var(--ink-soft)">
+            {{ p.stop_loss_ratio != null ? `止损 ${pct(-p.stop_loss_ratio)}` : '—' }}
+            <span v-if="p.take_profit_ratio != null"> / 止盈 {{ pct(p.take_profit_ratio) }}</span>
+            <span v-if="p.trailing_stop_ratio != null"> / 回撤 {{ pct(p.trailing_stop_ratio) }}</span>
+          </td>
+          <td>
+            <span v-if="riskHint(p)" class="badge badge-red">{{ riskHint(p) }}</span>
+            <span v-else class="badge badge-gray">持有</span>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <div v-else class="empty-state"><p>暂无纸面持仓（hermes 信号 OPEN 后自动记账，CLOSE 清仓）</p></div>
   </div>
 
   <!-- B4b: 工作台（持仓/委托/成交） -->
@@ -1147,6 +1227,10 @@ onUnmounted(closeEventStreams)
 </template>
 
 <style scoped>
+/* 0020 纸面持仓：浮盈红绿色标 + 已过风控线行高亮 */
+.pos-green { color: var(--green); font-weight: 600; }
+.pos-red { color: var(--red); font-weight: 600; }
+tr.risk-near td { background: rgba(220, 38, 38, 0.06); }
 .channel-bar {
   display: flex;
   align-items: center;

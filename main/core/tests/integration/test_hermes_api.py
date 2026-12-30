@@ -215,3 +215,62 @@ def test_create_session_api_accepts_hermes_mode(client):
     }).json()
     assert body["code"] == 400
     assert "hermes" in body["message"]
+
+
+# ---------------- 0020：纸面持仓接口 ----------------
+
+def _patch_prices(monkeypatch, table):
+    monkeypatch.setattr(hermes_service, "_fetch_daily_prices",
+                        lambda codes, count=250: table)
+
+
+def test_paper_positions_replay_entry_and_ratios(client, monkeypatch):
+    """回放信号流水得持仓：同码两次 OPEN 取最近 entry；CLOSE 清仓；
+    alert session 信号不计入；现价/最高价只取建仓日之后的 bar。"""
+    c, Session = client
+    _seed(Session)
+    ts = [datetime(2026, 10, 23, 15, 0), datetime(2026, 10, 26, 15, 0),
+          datetime(2026, 10, 27, 15, 0)]
+    table = {"000001.SZ": (ts, [12.5, 12.34, 11.0], [12.8, 12.9, 13.0])}
+    _patch_prices(monkeypatch, table)
+    body = c.get("/api/hermes/positions").json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert [i["stock_code"] for i in items] == ["000001.SZ"]
+    it = items[0]
+    assert Decimal(it["entry_price"]) == Decimal("12.34")
+    assert Decimal(it["price"]) == Decimal("11.0")
+    assert Decimal(it["highest_price"]) == Decimal("13.0")
+    assert it["profit_ratio"] == pytest.approx((11.0 - 12.34) / 12.34, abs=1e-4)
+    assert it["drawdown_ratio"] == pytest.approx((13.0 - 11.0) / 13.0, abs=1e-4)
+    assert it["entry_time"].startswith("2026-10-26T14:20")
+    # 风控阈值随策略带出（Strategy 模型默认值）
+    assert it["stop_loss_ratio"] == pytest.approx(0.05)
+    assert it["take_profit_ratio"] == pytest.approx(0.15)
+    assert it["trailing_stop_ratio"] == pytest.approx(0.03)
+
+
+def test_paper_positions_price_fetch_failure_graceful(client, monkeypatch):
+    """行情拉取失败不报错：持仓仍返回，价格字段置空。"""
+    c, Session = client
+    _seed(Session)
+
+    def boom(codes, count=250):
+        raise RuntimeError("TDX down")
+
+    monkeypatch.setattr(hermes_service, "_fetch_daily_prices", boom)
+    body = c.get("/api/hermes/positions").json()
+    assert body["code"] == 0
+    items = body["data"]["items"]
+    assert [i["stock_code"] for i in items] == ["000001.SZ"]
+    assert items[0]["price"] is None
+    assert items[0]["profit_ratio"] is None
+    assert Decimal(items[0]["entry_price"]) == Decimal("12.34")
+
+
+def test_paper_positions_empty(client):
+    c, _ = client
+    body = c.get("/api/hermes/positions").json()
+    assert body["code"] == 0
+    assert body["data"]["items"] == []
+    assert body["data"]["total"] == 0

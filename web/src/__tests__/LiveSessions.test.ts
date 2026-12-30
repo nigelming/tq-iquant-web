@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 会话 CRUD/启停 + 工作台历史查询 + 组合选单全走 ../api 客户端（import 的即 mock 的 vi.fn）
-const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession } = vi.hoisted(() => ({
+const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetHermesPositions } = vi.hoisted(() => ({
   mockGetLiveSessions: vi.fn(),
   mockCreateLiveSession: vi.fn(),
   mockStartLiveSession: vi.fn(),
@@ -10,8 +10,10 @@ const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockSt
   mockGetLiveChannel: vi.fn(),
   mockTestLiveChannel: vi.fn(),
   mockGetLiveSession: vi.fn(),
+  mockGetHermesPositions: vi.fn(),
 }))
 vi.mock('../api', () => ({
+  getHermesPositions: mockGetHermesPositions,
   getLiveSessions: mockGetLiveSessions,
   createLiveSession: mockCreateLiveSession,
   startLiveSession: mockStartLiveSession,
@@ -54,7 +56,7 @@ class FakeEventSource {
 }
 
 import LiveSessions from '../views/LiveSessions.vue'
-import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession } from '../api'
+import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getHermesPositions } from '../api'
 import { deriveBlockCode } from '../utils/blockCode'
 
 const runningSession = { id: 7, name: '模拟盘A', mode: 'simulation', status: 'running', started_at: null, stopped_at: null, portfolio_ids: [] }
@@ -75,6 +77,7 @@ beforeEach(() => {
   ;(getLiveDecisions as any).mockResolvedValue({ summary: [], events: [] })
   ;(getLiveSignals as any).mockResolvedValue({ items: [], total: 0 })
   ;(getLiveSession as any).mockResolvedValue({ account_snapshot: null, trading_calendar: null })
+  ;(getHermesPositions as any).mockResolvedValue({ items: [], total: 0 })
   ;(getPortfolios as any).mockResolvedValue([])
   ;(getFormulas as any).mockResolvedValue([])
   ;(getLiveChannel as any).mockResolvedValue({
@@ -1568,6 +1571,79 @@ describe('LiveSessions.vue 交易日历可见性', () => {
 
     expect(w.find('[data-test="calendar-degraded"]').exists()).toBe(false)
     expect(w.find('[data-test="calendar-info"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+
+describe('LiveSessions.vue 纸面持仓面板（0020 hermes）', () => {
+  const pos = {
+    portfolio_id: 1, strategy_id: 1, stock_code: '000001.SZ', period: '1d',
+    entry_price: '12.340', entry_time: '2026-10-26T14:20:00+08:00', entry_source: 'open_sig',
+    price: '11.000', highest_price: '13.000',
+    profit_ratio: -0.10859, drawdown_ratio: 0.15384,
+    stop_loss_ratio: 0.08, take_profit_ratio: 0.15, trailing_stop_ratio: 0.03,
+    entry_signal_id: 1,
+  }
+  const posWin = {
+    ...pos, stock_code: '600000.SH', entry_price: '8.900', price: '9.968',
+    highest_price: '9.968', profit_ratio: 0.12, drawdown_ratio: 0,
+  }
+
+  it('挂载即拉取并渲染纸面持仓（买入价/现价/浮盈/回撤）', async () => {
+    ;(getHermesPositions as any).mockResolvedValue({ items: [pos], total: 1 })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    expect(mockGetHermesPositions).toHaveBeenCalled()
+    const panel = w.find('[data-test="paper-positions"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('000001.SZ')
+    expect(panel.text()).toContain('12.340')
+    expect(panel.text()).toContain('11.000')
+    expect(panel.text()).toContain('-10.9%')
+    expect(panel.text()).toContain('15.4%')
+    w.unmount()
+  })
+
+  it('浮盈为正绿色、为负红色；已过风控线行高亮并标注', async () => {
+    ;(getHermesPositions as any).mockResolvedValue({ items: [pos, posWin], total: 2 })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const rows = w.findAll('[data-test="paper-positions"] tbody tr')
+    expect(rows.length).toBe(2)
+    // 000001.SZ：浮盈 -10.9% 已破止损线（后端优先级 stop_loss > take_profit > trailing）
+    expect(rows[0].classes().join(' ')).toContain('risk-near')
+    expect(rows[0].text()).toContain('已破止损线')
+    // 600000.SH：浮盈 +12.0%（未过止盈线 15%），无风控线触发
+    expect(rows[1].classes().join(' ')).not.toContain('risk-near')
+    expect(rows[1].text()).toContain('+12.0%')
+    expect(rows[1].text()).not.toContain('已过')
+    w.unmount()
+  })
+
+  it('刷新按钮重新拉取', async () => {
+    const w = mount(LiveSessions)
+    await flushPromises()
+    mockGetHermesPositions.mockClear()
+    await w.find('[data-test="paper-positions-refresh"]').trigger('click')
+    await flushPromises()
+    expect(mockGetHermesPositions).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('无持仓 → 空态提示', async () => {
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(w.find('[data-test="paper-positions"]').text()).toContain('暂无纸面持仓')
+    w.unmount()
+  })
+
+  it('接口失败不阻塞页面（持仓置空）', async () => {
+    ;(getHermesPositions as any).mockRejectedValue(new Error('network'))
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(w.find('[data-test="paper-positions"]').text()).toContain('暂无纸面持仓')
     w.unmount()
   })
 })

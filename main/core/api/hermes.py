@@ -22,6 +22,15 @@ def health():
     return ok({"ok": True, "date": now_shanghai().date().isoformat()})
 
 
+@router.get("/positions")
+def positions(
+    portfolio_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+):
+    """hermes 纸面持仓（0020）：回放信号流水推算持仓 + 现价/浮盈/回撤。"""
+    return ok(hermes_service.paper_positions(db, portfolio_id=portfolio_id))
+
+
 @router.get("/signals")
 def signals(
     date: Optional[str] = None,

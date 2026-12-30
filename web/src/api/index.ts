@@ -1831,6 +1831,38 @@ export async function getLiveChannel(engine?: LiveEngineKey) {
   return res.data.data
 }
 
+// ---- 0020: hermes 纸面持仓（信号流水回放 + TQ 现价/浮盈/回撤）----
+
+export interface HermesPositionItem {
+  portfolio_id: number | null
+  strategy_id: number | null
+  stock_code: string
+  period: string
+  entry_price: string | null   // 14:20 信号价（OPEN/ADD 落库的 entry_price）
+  entry_time: string | null
+  entry_source: string | null  // 建仓信号公式名
+  price: string | null         // 最新 1d 收盘价（TQ 拉取失败时 null）
+  highest_price: string | null // 建仓日以来最高价（含最高价字段）
+  profit_ratio: number | null  // 浮盈比例（(现价-买入价)/买入价）
+  drawdown_ratio: number | null // 高点回撤比例（(最高-现价)/最高）
+  stop_loss_ratio: number | null
+  take_profit_ratio: number | null
+  trailing_stop_ratio: number | null
+  entry_signal_id: number | null
+}
+
+export interface HermesPositionData {
+  items: HermesPositionItem[]
+  total: number
+}
+
+export async function getHermesPositions(portfolioId?: number) {
+  const res = await api.get<ApiResponse<HermesPositionData>>('/hermes/positions', {
+    params: portfolioId ? { portfolio_id: portfolioId } : {},
+  })
+  return res.data.data
+}
+
 export async function testLiveChannel(
   channel: 'ths_ui' | 'iquant_bridge' | 'tdx_tq', mode = 'simulation',
 ) {
