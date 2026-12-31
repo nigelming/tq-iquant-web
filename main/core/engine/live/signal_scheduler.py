@@ -195,6 +195,7 @@ class SignalScheduler:
     def _execute_inject(self, batch: DueBatch) -> int:
         bars_by_code = {}
         stocks = {}
+        missing = []
         current = effective_signal_data_end(
             batch.frequency, batch.strategies[0].signal_data_end
         ) == "current"
@@ -207,6 +208,8 @@ class SignalScheduler:
             )
             bars = self._quote(code, batch.period, count)
             if not bars:
+                # 2026-12-31 事故：取数缺失静默 continue → OPEN 信号无痕丢失。
+                missing.append(code)
                 continue
             if not current:
                 capped = []
@@ -223,7 +226,22 @@ class SignalScheduler:
             # 排序由 _quote→_sort_and_cap 保证，末根即目标 bar。
             stocks[code] = to_ohlcv(bars[-1])
         if not stocks:
+            logger.warning(
+                "[signal-schedule] inject quote missing session=%s "
+                "portfolio=%s codes=%d all_empty=true sample=%s",
+                getattr(self.ctx, "session_id", None),
+                batch.portfolio.portfolio_id, len(missing),
+                missing[:5],
+            )
             return 0
+        if missing:
+            logger.warning(
+                "[signal-schedule] inject quote missing session=%s "
+                "portfolio=%s codes=%d/%d sample=%s",
+                getattr(self.ctx, "session_id", None),
+                batch.portfolio.portfolio_id, len(missing), len(stocks),
+                missing[:10],
+            )
         bar = BarEvent(stocks=stocks, bar_time=batch.bar_time,
                        period=batch.period, bars_by_code=bars_by_code)
         self.market_data.fill_signal_cache(

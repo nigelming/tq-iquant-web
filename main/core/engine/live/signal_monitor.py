@@ -324,6 +324,10 @@ class SignalMonitor:
                 continue
             series.append((bt, ohlcv))
         if not series:
+            # 2026-12-31 事故：空报价静默跳过 → 全池 CLOSE 无痕丢失。必须留痕。
+            logger.warning(
+                "hermes risk: no usable bars code=%s period=%s bars_in=%d",
+                code, period, len(bars))
             return None, None
         current = series[-1][1]["close"]
         entry_date = entry_bar_time.date()
@@ -337,10 +341,12 @@ class SignalMonitor:
 
     def _risk_gate(self, st, entry, current, highest):
         """止损 > 止盈 > 回落，返回首个触发的闸门；未触发返回 None。
-        trigger_value 存阈值百分数整数（8/15/3），与列表展示口径一致。"""
-        sl = self._ratio(getattr(st, "stop_loss_ratio", None))
-        tp = self._ratio(getattr(st, "take_profit_ratio", None))
-        tr = self._ratio(getattr(st, "trailing_stop_ratio", None))
+        trigger_value 存阈值百分数整数（8/15/3），与列表展示口径一致。
+        风控参数兼容两种形状：StrategyContext.strategy_risk（生产装配）与
+        扁平属性（测试/ORM）。2026-12-31 事故：只读扁平 → 生产三闸门全哑。"""
+        sl = self._risk_ratio(st, "stop_loss_ratio")
+        tp = self._risk_ratio(st, "take_profit_ratio")
+        tr = self._risk_ratio(st, "trailing_stop_ratio")
         if entry and entry > 0:
             loss = (entry - current) / entry
             if sl and loss >= sl:
@@ -365,6 +371,15 @@ class SignalMonitor:
             return None
         return r if r > 0 else None
 
+    @classmethod
+    def _risk_ratio(cls, st, name):
+        """风控参数解析：优先 StrategyContext.strategy_risk（生产装配），
+        回退扁平属性（测试/ORM 形状）。"""
+        sr = getattr(st, "strategy_risk", None)
+        v = getattr(sr, name, None)
+        if v is None:
+            v = getattr(st, name, None)
+        return cls._ratio(v)
 
     def report_runtime_error(self, portfolio, strategy, formula_name: str,
                              message: str) -> None:

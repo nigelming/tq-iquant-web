@@ -474,3 +474,73 @@ def test_hermes_risk_missing_price_tolerated():
     assert db.query(LiveSignal).filter(
         LiveSignal.signal_type == "CLOSE").count() == 0
     db.close()
+
+
+def _risk_ctx_nested():
+    """生产装配形状：风控参数挂 StrategyContext.strategy_risk 子对象（非扁平）。"""
+    st = SimpleNamespace(
+        strategy_id=1, period="1d", formula_id=10, formula_name="momentum",
+        strategy_risk=SimpleNamespace(
+            stop_loss_ratio=Decimal("0.08"),
+            take_profit_ratio=Decimal("0.15"),
+            trailing_stop_ratio=Decimal("0.03"),
+        ),
+    )
+    return SimpleNamespace(portfolio_id=1, strategies=[st])
+
+
+def test_hermes_risk_reads_ratios_from_strategy_risk():
+    """真实装配（assemble_portfolio）风控参数在 strategy_risk 子对象上——
+    2026-12-31 事故：_risk_gate 只读扁平 getattr → 生产三闸门全哑静默漏报。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx_nested(), _risk_ctx_nested().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.2), ("20261024", 11.5, 11.5),
+                          ("20261026", 11.0, 11.2)]))
+    db = Session()
+    rows = db.query(LiveSignal).filter(LiveSignal.signal_type == "CLOSE").all()
+    assert len(rows) == 1
+    assert rows[0].signal_name == "trailing_stop"
+    assert rows[0].trigger_value == 3
+    db.close()
+
+
+def test_hermes_risk_nested_stop_loss_priority():
+    """strategy_risk 形状下止损优先于回落。"""
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    mon.evaluate_risk(_risk_ctx_nested(), _risk_ctx_nested().strategies,
+                      bar_time=_BATCH_T, quote=_quote_of([
+                          ("20261023", 10.0, 10.1), ("20261026", 9.1, 9.1)]))
+    db = Session()
+    rows = db.query(LiveSignal).filter(LiveSignal.signal_type == "CLOSE").all()
+    assert len(rows) == 1
+    assert rows[0].signal_name == "stop_loss"
+    db.close()
+
+
+def test_hermes_risk_empty_quote_logs_warning(caplog):
+    """取价返回空（2026-12-31 假设场景）→ WARNING 留痕，不再静默跳过。"""
+    import logging
+    Session, _ = _factory()
+    _seed(Session)
+    _seed_open_signal(Session)
+    mon = _hermes_monitor(Session)
+    with caplog.at_level(logging.WARNING,
+                         logger="core.engine.live.signal_monitor"):
+        mon.evaluate_risk(_risk_ctx_nested(), _risk_ctx_nested().strategies,
+                          bar_time=_BATCH_T,
+                          quote=lambda code, period="1d", count=10: [])
+    recs = [r for r in caplog.records
+            if "no usable bars" in r.getMessage()]
+    assert recs, "空报价应有 no usable bars WARNING"
+    assert "000001.SZ" in recs[0].getMessage()
+    db = Session()
+    assert db.query(LiveSignal).filter(
+        LiveSignal.signal_type == "CLOSE").count() == 0
+    db.close()

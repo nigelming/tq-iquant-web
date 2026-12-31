@@ -398,3 +398,35 @@ def test_execute_skips_risk_for_plain_monitor():
     sched.execute(batch)
     assert not hasattr(mon, "risk_calls") or not getattr(mon, "risk_calls", [])
     assert mon.calls
+
+
+def test_execute_inject_quote_missing_logs_warning(caplog):
+    """OPEN 侧可观测性（2026-12-31 事故）：inject 取数缺失/全空必须留痕。"""
+    strategy = _strategy(signal_frequency="1d", signal_at="14:30",
+                         signal_data_end="completed")
+    md = ExecuteMarketData()
+    disp = SimpleNamespace(
+        query_quote=lambda code, period="1m", count=10: []  # 全部取空
+    )
+    ctx = SimpleNamespace(session_id=7, portfolios=[
+        SimpleNamespace(portfolio_id=1, strategies=[strategy])],
+        code_period_count={}, dispatcher=disp)
+    sched = SignalScheduler(
+        ctx, md,
+        lambda: FakeCalendar([date(2026, 10, 23), date(2026, 10, 26)]),
+        {1: "momentum"}, {"momentum": 200}, {1: 10}, FakeMonitor(), FakeAlert(),
+    )
+    batch = DueBatch(
+        portfolio=ctx.portfolios[0], strategies=[strategy],
+        frequency="1d", period="1d", mode="inject",
+        bar_time=datetime(2026, 10, 26, 14, 30),
+        data_end_date=date(2026, 10, 23),
+    )
+    with caplog.at_level(logging.WARNING,
+                         logger="core.engine.live.signal_scheduler"):
+        sched.execute(batch)
+    recs = [r for r in caplog.records
+            if "inject quote missing" in r.getMessage()]
+    assert recs, "inject 取数缺失应有 WARNING"
+    assert "000001.SZ" in recs[0].getMessage()
+    assert not md.fills, "全空不应触发 fill/evaluate"
